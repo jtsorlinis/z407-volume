@@ -24,7 +24,7 @@ final class SteppedLevel {
         view = LevelSliderView(title: name, lowSymbol: symbols.low, highSymbol: symbols.high)
     }
 
-    /// Steps from minimum to maximum; override with `defaults write io.github.godisemo.z407-volume <stepsKey> -int N`.
+    /// Steps from minimum to maximum; override with `defaults write io.github.jtsorlinis.z407-volume <stepsKey> -int N`.
     var steps: Int { max(1, defaults.object(forKey: stepsKey) as? Int ?? defaultSteps) }
 
     var level: Int {

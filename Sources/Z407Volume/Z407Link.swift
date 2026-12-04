@@ -36,7 +36,7 @@ final class Z407Link: NSObject {
     private let acquireTimeout: TimeInterval = 6
     /// The speaker acknowledges every step however fast they arrive, but doesn't apply steps
     /// written back to back (audible glitches, level drift); 40 ms apart is reliable. Override with
-    /// `defaults write io.github.godisemo.z407-volume StepIntervalMs -int N`.
+    /// `defaults write io.github.jtsorlinis.z407-volume StepIntervalMs -int N`.
     private var stepInterval: TimeInterval {
         Double(UserDefaults.standard.object(forKey: "StepIntervalMs") as? Int ?? 40) / 1000
     }

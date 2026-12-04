@@ -10,7 +10,7 @@ enum Diagnostics {
     static var onEvent: ((String) -> Void)?
     private(set) static var recent: [String] = []
 
-    private static let logger = Logger(subsystem: "io.github.godisemo.z407-volume", category: "app")
+    private static let logger = Logger(subsystem: "io.github.jtsorlinis.z407-volume", category: "app")
     private static let maxRecent = 200
     private static let maxFileBytes = 1_000_000
     private static let handle = openFile()

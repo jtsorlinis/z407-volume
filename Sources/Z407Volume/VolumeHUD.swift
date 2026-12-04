@@ -6,8 +6,8 @@ import AppKit
 enum VolumeHUD {
     private static let panel = HUDPanel()
 
-    static func show(level: Int, steps: Int, muted: Bool = false) {
-        panel.show(fraction: muted ? 0 : Double(level) / Double(max(steps, 1)), muted: muted)
+    static func show(level: Int, steps: Int) {
+        panel.show(fraction: Double(level) / Double(max(steps, 1)))
     }
 }
 
@@ -54,9 +54,8 @@ private final class HUDPanel {
         ])
     }
 
-    func show(fraction: Double, muted: Bool) {
-        icon.image = NSImage(systemSymbolName: Self.symbol(fraction: fraction, muted: muted),
-                             accessibilityDescription: muted ? "Muted" : "Volume")
+    func show(fraction: Double) {
+        icon.image = NSImage(systemSymbolName: Self.symbol(fraction: fraction), accessibilityDescription: "Volume")
         bar.fraction = fraction
 
         // Top-right of the screen under the pointer, below the menu bar.
@@ -88,9 +87,8 @@ private final class HUDPanel {
         }
     }
 
-    private static func symbol(fraction: Double, muted: Bool) -> String {
+    private static func symbol(fraction: Double) -> String {
         switch fraction {
-        case _ where muted: "speaker.slash.fill"
         case 0: "speaker.fill"
         case ..<0.34: "speaker.wave.1.fill"
         case ..<0.67: "speaker.wave.2.fill"

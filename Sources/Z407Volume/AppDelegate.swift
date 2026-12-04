@@ -19,8 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var inputItems: [Z407.Input: NSMenuItem] = [:]
     /// Shown only when the menu is opened with Option held, like the Wi-Fi menu.
     private var advancedItems: [NSMenuItem] = []
-    private let muteItem = NSMenuItem(title: "Mute", action: #selector(toggleMute), keyEquivalent: "")
-    private let interceptItem = NSMenuItem(title: "Intercept Volume Keys", action: #selector(toggleIntercept), keyEquivalent: "")
+    private let interceptItem = NSMenuItem(title: "Volume Keys Control Speaker", action: #selector(toggleIntercept), keyEquivalent: "")
     private let syncOnStartItem = NSMenuItem(title: "Sync on Startup", action: #selector(toggleSyncOnStart), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
     private var accessPoll: Timer?
@@ -28,9 +27,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let defaults = UserDefaults.standard
     private let interceptKey = "InterceptVolumeKeys"
     private let inputKey = "LastInput"
-    private let mutedKey = "Muted"
     private let needsSyncKey = "NeedsSync"
     private let syncOnStartKey = "SyncOnStart"
+    private let loginDefaultAppliedKey = "LoginItemDefaultApplied"
     private var syncOnStart: Bool { defaults.object(forKey: syncOnStartKey) as? Bool ?? true }
     /// Something other than this app may have changed the speaker (another client held it, it was
     /// off, the Mac slept, a sync was cut short): the next session re-syncs volume and bass.
@@ -43,12 +42,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Launch and wake connect straight away to sync, once Bluetooth is up.
     private var connectWhenAvailable = false
     private var input: Z407.Input? { defaults.string(forKey: inputKey).flatMap(Z407.Input.init(rawValue:)) }
-    /// The speaker never reports mute, so this is toggled on each `playPause` written while the
-    /// input isn't Bluetooth. Pressing the dial desyncs it.
-    private var muted: Bool {
-        get { defaults.bool(forKey: mutedKey) }
-        set { defaults.set(newValue, forKey: mutedKey) }
-    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
@@ -57,19 +50,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.menu = buildMenu()
+        applyLoginItemDefault()
 
-        keys.isIntercepting = defaults.object(forKey: interceptKey) as? Bool ?? true
+        keys.isIntercepting = defaults.bool(forKey: interceptKey)
         keys.onPress = { [weak self] key in
             guard let self else { return }
             Diagnostics.record("Key: \(key)")
-            switch key {
-            case .mute:
-                self.toggleMute()
-            case .volumeUp, .volumeDown:
-                self.sendVolume([key == .volumeUp ? .volumeUp : .volumeDown])
-            }
-            VolumeHUD.show(level: self.volume.projected(after: self.link.pendingCommands),
-                           steps: self.volume.steps, muted: self.projectedMuted)
+            self.send([key == .volumeUp ? .volumeUp : .volumeDown])
+            VolumeHUD.show(level: self.volume.projected(after: self.link.pendingCommands), steps: self.volume.steps)
         }
         link.onStateChange = { [weak self] state in self?.linkStateChanged(state) }
         link.sessionPrologue = { [weak self] in self?.syncCommands() ?? [] }
@@ -81,19 +69,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.syncWritesRemaining -= 1
                 if self.syncWritesRemaining == 0 { Diagnostics.record("Sync complete") }
             }
-            if command == .playPause && self.input != .bluetooth {
-                self.muted.toggle()
-                Diagnostics.record(self.muted ? "Muted" : "Unmuted")
-                self.refresh()
-            }
         }
         link.onResponse = { [weak self] response in self?.handle(response) }
         volume.view.onSet = { [weak self] target in
             guard let self else { return }
-            self.sendVolume(self.volume.commands(toReach: target, pending: self.link.pendingCommands))
+            self.send(self.volume.commands(toReach: target, pending: self.link.pendingCommands))
         }
         volume.view.onStep = { [weak self] delta in
-            self?.sendVolume([delta > 0 ? .volumeUp : .volumeDown])
+            self?.send([delta > 0 ? .volumeUp : .volumeDown])
         }
         bass.view.onStep = { [weak self] delta in
             self?.send([delta > 0 ? .bassUp : .bassDown])
@@ -118,7 +101,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Accessibility
 
+    /// The tap needs Accessibility, so it's started (and the permission asked for) only while the
+    /// volume keys are routed to the speaker. Once running it stays, passing keys through when off.
     private func startKeyTap() {
+        guard keys.isIntercepting, !keys.isRunning, accessPoll == nil else { return }
         if AXIsProcessTrusted() && keys.start() {
             Diagnostics.record("Volume key tap active")
             return
@@ -137,26 +123,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: - Levels and mute
+    // MARK: - Levels
 
     private func send(_ commands: [Z407.Command]) {
         commands.forEach(link.send)
-    }
-
-    /// Changing the volume unmutes first, as macOS does.
-    private func sendVolume(_ commands: [Z407.Command]) {
-        if projectedMuted && !commands.isEmpty { link.send(.playPause) }
-        send(commands)
-    }
-
-    /// Mute state once queued toggles are written (`muted` flips only on write).
-    private var projectedMuted: Bool {
-        link.pendingCommands.filter { $0 == .playPause }.count % 2 == 1 ? !muted : muted
-    }
-
-    @objc private func toggleMute() {
-        guard input != .bluetooth else { return }
-        link.send(.playPause)
     }
 
     // MARK: - Sync
@@ -222,9 +192,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         link.send(input.command)
     }
 
-    @objc private func playPause() { link.send(.playPause) }
-    @objc private func nextTrack() { link.send(.nextTrack) }
-    @objc private func previousTrack() { link.send(.previousTrack) }
     @objc private func enablePairing() { link.send(.bluetoothPairing) }
 
     @objc private func factoryReset() {
@@ -258,8 +225,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.view = level.view
             menu.addItem(item)
         }
-        muteItem.target = self
-        menu.addItem(muteItem)
         menu.addItem(advanced(item("Re-sync Now (dip to zero and back)", #selector(syncNow))))
         menu.addItem(.separator())
         menu.addItem(submenu("Input", Z407.Input.allCases.map { input in
@@ -267,17 +232,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             inputItems[input] = item
             return item
         }))
-        menu.addItem(submenu("Bluetooth Playback", [
-            item("Play/Pause", #selector(playPause)),
-            item("Next Track", #selector(nextTrack)),
-            item("Previous Track", #selector(previousTrack)),
-        ]))
-        menu.addItem(.separator())
-        loginItem.target = self
-        menu.addItem(loginItem)
-        menu.addItem(advanced(.separator()))
         interceptItem.target = self
-        menu.addItem(advanced(interceptItem))
+        loginItem.target = self
+        menu.addItem(submenu("Options", [interceptItem, loginItem]))
+        menu.addItem(advanced(.separator()))
         syncOnStartItem.target = self
         menu.addItem(advanced(syncOnStartItem))
         menu.addItem(advanced(item("Enter Bluetooth Pairing Mode", #selector(enablePairing))))
@@ -314,20 +272,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refresh() {
-        let (symbol, text): (String, String)
-        if !keys.isRunning {
-            (symbol, text) = ("exclamationmark.triangle", "Needs Accessibility access (System Settings › Privacy & Security)")
+        // The status line sets the menu's width, so it stays short; the explanation is the tooltip.
+        let (symbol, text, detail): (String, String, String)
+        let needsAccessibility = keys.isIntercepting && !keys.isRunning
+        if needsAccessibility {
+            (symbol, text, detail) = ("exclamationmark.triangle", "Needs Accessibility access",
+                                      "Turn on Z407 Volume in System Settings › Privacy & Security › Accessibility")
         } else {
             switch link.state {
-            case .bluetoothUnavailable: (symbol, text) = ("exclamationmark.triangle", "Bluetooth off or not permitted")
-            case .idle: (symbol, text) = ("hifispeaker", "Disconnected (speaker released)")
-            case .connecting: (symbol, text) = ("antenna.radiowaves.left.and.right", "Connecting…")
-            case .ready: (symbol, text) = ("hifispeaker.fill", "Connected")
-            case .unreachable: (symbol, text) = ("speaker.slash", "Unreachable (asleep or in use by another remote)")
+            case .bluetoothUnavailable:
+                (symbol, text, detail) = ("exclamationmark.triangle", "Bluetooth unavailable",
+                                          "Bluetooth is off, or Z407 Volume isn't allowed to use it")
+            case .idle:
+                (symbol, text, detail) = ("hifispeaker", "Disconnected",
+                                          "Speaker released so another device can use it; reconnects when needed")
+            case .connecting:
+                (symbol, text, detail) = ("antenna.radiowaves.left.and.right", "Connecting…", "Connecting to the speaker")
+            case .ready:
+                (symbol, text, detail) = ("hifispeaker.fill", "Connected", "Releases the speaker after 5 s idle")
+            case .unreachable:
+                (symbol, text, detail) = ("speaker.slash", "Unreachable", "The speaker is asleep or in use by another remote")
             }
         }
         statusLine.title = text
-        accessibilityItem.isHidden = keys.isRunning
+        statusLine.toolTip = detail
+        accessibilityItem.isHidden = !needsAccessibility
         if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: text) {
             image.isTemplate = true
             statusItem.button?.image = image
@@ -335,14 +304,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             statusItem.button?.title = "Z407"
         }
-        statusItem.button?.toolTip = "Z407 Volume: \(text)"
+        statusItem.button?.toolTip = "Z407 Volume: \(text)\n\(detail)"
         volume.refreshView()
         bass.refreshView()
         for (candidate, item) in inputItems { item.state = candidate == input ? .on : .off }
-        // On Bluetooth, playPause is play/pause, so the mute key goes back to macOS.
-        keys.interceptsMute = input != .bluetooth
-        muteItem.isEnabled = input != .bluetooth
-        muteItem.state = muted ? .on : .off
         interceptItem.state = keys.isIntercepting ? .on : .off
         syncOnStartItem.state = syncOnStart ? .on : .off
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -357,7 +322,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleIntercept() {
         keys.isIntercepting.toggle()
         defaults.set(keys.isIntercepting, forKey: interceptKey)
-        Diagnostics.record("Intercept volume keys: \(keys.isIntercepting)")
+        Diagnostics.record("Volume keys control speaker: \(keys.isIntercepting)")
+        startKeyTap()
         refresh()
     }
 
@@ -365,6 +331,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaults.set(!syncOnStart, forKey: syncOnStartKey)
         Diagnostics.record("Sync on startup: \(syncOnStart)")
         refresh()
+    }
+
+    /// Open at Login starts on: registered once, on the first launch from an Applications folder
+    /// (registering a copy in build/ would point the login item there). Turning it off sticks.
+    private func applyLoginItemDefault() {
+        guard !defaults.bool(forKey: loginDefaultAppliedKey),
+              Bundle.main.bundleURL.deletingLastPathComponent().lastPathComponent == "Applications"
+        else { return }
+        defaults.set(true, forKey: loginDefaultAppliedKey)
+        guard SMAppService.mainApp.status != .enabled else { return }
+        do {
+            try SMAppService.mainApp.register()
+            Diagnostics.record("Open at Login enabled by default")
+        } catch {
+            Diagnostics.record("Open at Login default failed: \(error.localizedDescription)")
+        }
     }
 
     @objc private func toggleLogin() {
@@ -384,7 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let header = [
             "User: \(NSUserName()), macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
             "Accessibility: \(AXIsProcessTrusted() ? "granted" : "not granted"), key tap: \(keys.isRunning ? "active" : "inactive"), intercepting: \(keys.isIntercepting)",
-            "Link: \(link.state), input: \(input?.title ?? "unknown"), muted: \(muted), sync pending: \(needsSync)",
+            "Link: \(link.state), input: \(input?.title ?? "unknown"), sync pending: \(needsSync)",
             "Estimates: volume \(volume.level)/\(volume.steps), bass \(bass.level)/\(bass.steps)",
             "---",
         ]

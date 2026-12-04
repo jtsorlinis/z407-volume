@@ -1,17 +1,16 @@
 import AppKit
 
-/// Active CGEventTap on system-defined (media key) events. Consuming the volume and mute keys
-/// here stops macOS from handling them, which also suppresses the "volume locked" HUD.
+/// Active CGEventTap on system-defined (media key) events. Consuming the volume keys here stops
+/// macOS from handling them, which also suppresses the "volume locked" HUD. The mute key always
+/// passes through: the Z407 has no real mute command (see README › Mute).
 /// Requires Accessibility permission; `start()` returns false until it is granted.
 /// Used only from the main thread; the tap's run loop source is on the main run loop.
 final class MediaKeyTap {
-    enum Key { case volumeUp, volumeDown, mute }
+    enum Key { case volumeUp, volumeDown }
 
     var onPress: (@MainActor (Key) -> Void)?
     /// When false, all keys pass through to macOS untouched.
     var isIntercepting = true
-    /// When false, the mute key passes through while volume keys are still intercepted.
-    var interceptsMute = true
     var isRunning: Bool { tap != nil }
 
     private var tap: CFMachPort?
@@ -22,7 +21,6 @@ final class MediaKeyTap {
     private let auxControlButtonsSubtype: Int16 = 8      // NX_SUBTYPE_AUX_CONTROL_BUTTONS
     private let soundUpKeyType = 0                       // NX_KEYTYPE_SOUND_UP
     private let soundDownKeyType = 1                     // NX_KEYTYPE_SOUND_DOWN
-    private let muteKeyType = 7                          // NX_KEYTYPE_MUTE
     private let keyDownState = 0x0A
 
     func start() -> Bool {
@@ -59,13 +57,11 @@ final class MediaKeyTap {
         switch (data1 & 0xFFFF_0000) >> 16 {
         case soundUpKeyType: key = .volumeUp
         case soundDownKeyType: key = .volumeDown
-        case muteKeyType where interceptsMute: key = .mute
         default: return passThrough
         }
         // Key-down and auto-repeat both arrive as the down state (repeat flag in bit 0); key-up
-        // is swallowed too so macOS never sees half a keypress. Mute is a toggle, so no repeats.
-        let isRepeat = data1 & 0x1 != 0
-        if (data1 & 0xFF00) >> 8 == keyDownState, !(key == .mute && isRepeat), let onPress {
+        // is swallowed too so macOS never sees half a keypress.
+        if (data1 & 0xFF00) >> 8 == keyDownState, let onPress {
             MainActor.assumeIsolated { onPress(key) }
         }
         return nil

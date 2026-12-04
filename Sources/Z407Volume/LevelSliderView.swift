@@ -13,7 +13,9 @@ final class LevelSliderView: NSView {
 
     init(title: String, lowSymbol: String, highSymbol: String) {
         self.title = title
-        super.init(frame: NSRect(x: 0, y: 0, width: 260, height: 52))
+        // Minimum width; stretches when another item makes the menu wider.
+        super.init(frame: NSRect(x: 0, y: 0, width: 220, height: 52))
+        autoresizingMask = [.width]
         label.font = .menuFont(ofSize: 0)
         label.textColor = .secondaryLabelColor
         slider.isContinuous = false
@@ -41,7 +43,7 @@ final class LevelSliderView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     func show(level: Int, steps: Int) {
-        label.stringValue = "\(title) (estimated): \(level) / \(steps)"
+        label.stringValue = "\(title): \(level) / \(steps)"
         slider.maxValue = Double(steps)
         slider.integerValue = level
     }

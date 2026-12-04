@@ -6,7 +6,11 @@
 
 <p align="center">
   Your Mac's volume keys, for Logitech Z407 speakers.<br>
-  A menu bar remote over Bluetooth LE: volume, bass, mute, input and playback.
+  A menu bar remote over Bluetooth LE: volume, bass and input.
+</p>
+
+<p align="center">
+  <sub>A separately maintained fork of <a href="https://github.com/Godisemo/z407-volume">Godisemo/z407-volume</a>.</sub>
 </p>
 
 <p align="center">
@@ -16,15 +20,17 @@
 </p>
 
 <p align="center">
-  <img src="docs/menu.png" width="480" alt="Z407 Volume menu with connection status, volume and bass sliders, mute, input and playback">
+  <img src="docs/menu.png" width="480" alt="Z407 Volume menu with connection status, volume and bass sliders and input">
   <br>
   <sub>The menu, with volume and bass sliders</sub>
 </p>
 
 ## Overview
 
-The volume and mute keys control the Z407 over Bluetooth LE, while audio keeps playing through the monitor's
-AUX jack. macOS normally locks the volume keys for digital outputs like that; this app takes them over.
+With **Options › Volume Keys Control Speaker** on, the volume keys control the Z407 over Bluetooth LE, while
+audio keeps playing through the monitor's AUX jack. macOS normally locks the volume keys for digital outputs
+like that; this app takes them over. The toggle is off by default, so the keys control the Mac's own volume
+until you turn it on. The menu's sliders work either way.
 
 The Z407 accepts one BLE client at a time, so the app connects only while it's in use. It stays disconnected
 until you press a key or use the menu. It then connects, sends the commands, keeps the link open for 5 s so
@@ -60,11 +66,12 @@ Requires the Xcode Command Line Tools (Swift 6) and macOS 13 or later.
 ./build.sh run        # install and (re)launch
 ```
 
-On first launch, macOS asks for two permissions:
+macOS asks for two permissions:
 
-1. **Bluetooth.** The app declares `NSBluetoothAlwaysUsageDescription` in `Resources/Info.plist`.
-2. **Accessibility**, needed to intercept the keys. Turn on Z407 Volume in System Settings › Privacy & Security ›
-   Accessibility, or use the menu's **Open Accessibility Settings…**. Until you do, the menu bar icon shows a ⚠.
+1. **Bluetooth**, on first launch. The app declares `NSBluetoothAlwaysUsageDescription` in `Resources/Info.plist`.
+2. **Accessibility**, needed to intercept the keys, when you first turn on **Volume Keys Control Speaker**. Turn on
+   Z407 Volume in System Settings › Privacy & Security › Accessibility, or use the menu's **Open Accessibility
+   Settings…**. Until you do, the menu bar icon shows a ⚠.
    Once access is granted, the app picks it up within about 2 s, without a restart.
 
 Accessibility has no Info.plist usage string, because macOS shows its own prompt. The app is **not
@@ -76,18 +83,21 @@ self-signed "Z407Volume Local Signing" identity in its own keychain (`~/Library/
 and `build.sh` uses it when it's there. Without it, `build.sh` signs ad hoc, and you'll have to re-add the app
 under Accessibility after every rebuild. `SIGN_IDENTITY="<name>"` overrides the identity.
 
-Before you enable **Open at Login**, run the app from `~/Applications`.
+**Open at Login** is on by default. The app turns it on the first time it runs from an Applications folder
+(`./build.sh install` or `run`), and macOS shows a notification when it does. After that the app leaves it
+alone, so turning it off sticks.
 
 ## Using it
 
-- **Volume keys** step the speaker's volume and show a volume popup in the top-right corner. Held keys repeat. The
-  "volume locked" popup macOS normally shows for digital outputs doesn't appear.
-- **Mute key** toggles the speaker's mute. Changing the volume unmutes, as it does in macOS. When the speaker's
-  input is Bluetooth, the Mute key goes to macOS instead (see [Mute](#mute)).
+With **Volume Keys Control Speaker** on (it's off by default), the **volume keys** step the speaker's volume
+and show a volume popup in the top-right corner. Held keys repeat. The "volume locked" popup macOS normally
+shows for digital outputs doesn't appear. With it off, they go to macOS as usual.
 
-The menu shows the connection status, the **Volume** and **Bass** sliders, **Mute**, **Input** (Bluetooth / AUX /
-USB), **Bluetooth Playback** (play/pause, next, previous), **Open at Login**, and **Quit**. The icons at each
-end of a slider step it down or up by one, without closing the menu.
+The **Mute key** always goes to macOS (see [Mute](#mute)).
+
+The menu shows the connection status, the **Volume** and **Bass** sliders, **Input** (Bluetooth / AUX / USB),
+**Options** (**Volume Keys Control Speaker** and **Open at Login**), and **Quit**. The icons at each end of a
+slider step it down or up by one, without closing the menu.
 
 **Option-click** the icon to show the advanced items as well:
 
@@ -95,14 +105,14 @@ end of a slider step it down or up by one, without closing the menu.
 |---|---|
 | Last: … | Most recent event (key press, connect step, error) |
 | Re-sync Now | Runs a [sync](#syncing) |
-| Intercept Volume Keys | Off hands all keys back to macOS |
 | Sync on Startup | Sync when the app starts (default on) |
 | Enter Bluetooth Pairing Mode | Makes the speaker discoverable to pair a new Bluetooth audio source |
 | Factory Reset Speaker… | Resets the Z407, after a confirmation |
 | Copy Diagnostics / Open Log | The event trail, for debugging |
 
-Status is one of: Disconnected (speaker released), Connecting…, Connected, Unreachable (asleep, or held by
-another client), Bluetooth off, or Needs Accessibility.
+Status is one of: Disconnected (speaker released for other devices), Connecting…, Connected, Unreachable (asleep,
+or held by another client), Bluetooth unavailable, or Needs Accessibility access (only while Volume Keys Control
+Speaker is on). Hover over the menu bar icon for the explanation.
 
 ## Levels are estimates
 
@@ -125,17 +135,17 @@ anything another client changed is undone. A sync runs at the start of the next 
 
 ### Mute
 
-No dedicated mute command is known. On AUX and USB, the Z407 treats Play/Pause (`80 04`, the dial's press) as
-a mute toggle, and on Bluetooth it's play/pause. The speaker's reply is the same whether the command mutes or
-unmutes, and volume steps don't unmute it. So the app tracks mute itself, flipping its state on every
-`80 04` it sends off Bluetooth. Pressing the dial desyncs it; toggle **Mute** once to realign. Sync doesn't touch
-mute.
+The app doesn't mute the speaker, and the Mute key always goes to macOS. No dedicated mute command is known.
+On AUX and USB, the Z407 treats Play/Pause (`80 04`, the dial's press) as a mute toggle, and on Bluetooth it's
+play/pause. The speaker's reply is the same whether the command mutes or unmutes, and volume steps don't unmute
+it, so there's no reliable way to know or show whether it's muted. Press the dial to mute and unmute.
 
 ## How it works
 
-- **Keys** (`MediaKeyTap.swift`): an active `CGEventTap` at the session level consumes the Sound Up/Down and
-  Mute `NX_SYSDEFINED` events, both key-down and key-up, so macOS never acts on them. Only the session on
-  screen receives key events, so the app must run in the account you're using.
+- **Keys** (`MediaKeyTap.swift`): while Volume Keys Control Speaker is on, an active `CGEventTap` at the session
+  level consumes the Sound Up/Down `NX_SYSDEFINED` events, both key-down and key-up, so macOS never acts on
+  them. Mute passes through. Only the session on screen receives key events, so the app must run in the
+  account you're using.
 - **Volume popup** (`VolumeHUD.swift`): a translucent, click-through panel with a speaker icon and a level
   bar. It shows the level the press is heading to, so it moves before the link is up. It can't use the system
   HUD: the private `OSDManager` calls that tools like MonitorControl used still exist on macOS 26+, but
@@ -156,7 +166,7 @@ mute.
 
 ## Settings
 
-Stored in the `io.github.godisemo.z407-volume` defaults domain. The menu covers the usual ones; these are
+Stored in the `io.github.jtsorlinis.z407-volume` defaults domain. The menu covers the usual ones; these are
 the tunables:
 
 | Key | Default | Meaning |
@@ -165,7 +175,7 @@ the tunables:
 | `BassSteps` | 16 | Bass steps from minimum to maximum |
 | `StepIntervalMs` | 40 | Gap between volume/bass steps; lower is faster, but steps start to get lost |
 
-For example, `defaults write io.github.godisemo.z407-volume StepIntervalMs -int 30`. The app picks up the
+For example, `defaults write io.github.jtsorlinis.z407-volume StepIntervalMs -int 30`. The app picks up the
 change on the next step.
 
 ## Sharing with another computer
@@ -219,11 +229,11 @@ only one client.
 
 `~/Library/Logs/Z407Volume.log` records every key press, link state change, sync, handshake step, and the raw
 bytes written (→) and received (←). The same events go to the unified log under subsystem
-`io.github.godisemo.z407-volume`.
+`io.github.jtsorlinis.z407-volume`.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The protocol knowledge comes from the community reverse-engineering credited above.
+MIT, see [LICENSE](LICENSE). Originally written by [Godisemo](https://github.com/Godisemo/z407-volume). The protocol knowledge comes from the community reverse-engineering credited above.
 
 This project is not affiliated with, endorsed by, or connected to Logitech. "Logitech" and "Z407" are
 trademarks of Logitech International S.A.

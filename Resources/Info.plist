@@ -9,7 +9,7 @@
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.godisemo.z407-volume</string>
+	<string>io.github.jtsorlinis.z407-volume</string>
 	<key>CFBundleName</key>
 	<string>Z407 Volume</string>
 	<key>CFBundlePackageType</key>

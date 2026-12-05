@@ -233,6 +233,10 @@ temporary keychain for the build and deleted afterwards. Without the secrets, fo
 forks, it signs ad hoc. Pushing a `v*` tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) also stamps that
 version into the app and publishes a GitHub release with the zip.
 
+`scripts/setup-release-signing.sh` creates that certificate and sets both secrets with `gh`. No local copy is
+kept, so the secrets are the only one. `--rotate` replaces an existing certificate, which changes the release
+signature, so users have to re-grant Accessibility once.
+
 `build.sh` reads two optional variables for this: `SWIFT_BUILD_FLAGS` (CI passes
 `--arch arm64 --arch x86_64`) and `VERSION` (becomes `CFBundleShortVersionString`).
 

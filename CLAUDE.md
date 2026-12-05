@@ -11,7 +11,10 @@ commands, connecting just in time and releasing the speaker after 5 s idle so a 
 - A key tap only sees input from the login session on screen; test key handling with the app's account in front.
 - Debugging: the app writes `~/Library/Logs/Z407Volume.log` (key presses, state changes, raw BLE bytes); read it directly rather than relying on `log show`.
 - The Z407 has no absolute volume or readback (verified with `--probe`, see README); slider levels are estimates counted from written steps. Step counts (volume 32, bass 16) were counted by ear.
-- `--probe` / `--speed-probe` run as a second instance (`open -n … --args --probe`) and need the menu app idle or quit, since the speaker takes one client.
+- `--probe` / `--speed-probe` run as a second instance (`open -n … --args --probe`) and need the menu app quit: the speaker takes one client, and while the menu app watches advertisements (mains power) a second instance gets no scan results or GATT replies.
 - Speaker acks (`c0 xx`) prove receipt only: unpaced steps are acked but not applied, so judge anything timing-related by ear.
+  Steps are still counted on their ack, and each waits for the previous ack (except a sync's timed sweep down to zero).
+- While released, on mains power only, the app watches the speaker's advertisements. A gap longer than
+  `AdvertisingGapSeconds` (5) means another remote held it and schedules a sync. Weak signal causes false gaps.
 - `./build.sh run` relaunches the app, which triggers the startup sync (audible dip) unless Sync on Startup is off.
 - Machine-specific notes, if any, live in the git-ignored `CLAUDE.local.md`.

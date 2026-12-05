@@ -1,7 +1,7 @@
 import Foundation
 
 /// A speaker setting the Z407 can only step, never report. The level is counted from the steps
-/// actually written, persisted across launches, and shown on a menu slider.
+/// the speaker acknowledged, persisted across launches, and shown on a menu slider.
 @MainActor
 final class SteppedLevel {
     let name: String
@@ -65,8 +65,11 @@ final class SteppedLevel {
     }
 
     /// The floor is the only level that can be known: step past it, then back up to the estimate.
-    func resyncCommands() -> [Z407.Command] {
+    /// The sweep down is timed, with a margin for steps the speaker drops, since extra steps at the
+    /// floor do nothing; the climb back up waits for each acknowledgement, since it must be exact.
+    func resyncWrites() -> [Z407Link.Write] {
         Diagnostics.record("Re-syncing \(name.lowercased()): down to zero, back up to \(level)")
-        return Array(repeating: down, count: steps + 5) + Array(repeating: up, count: level)
+        return Array(repeating: .init(command: down, timed: true), count: steps + 10)
+            + Array(repeating: .init(command: up), count: level)
     }
 }

@@ -34,6 +34,11 @@ enum Z407 {
 
         var payload: Data { Data([UInt8(rawValue >> 8), UInt8(rawValue & 0xFF)]) }
 
+        /// The speaker's confirmation of a command whose reply has no payload (all but the handshake):
+        /// the command with the direction bit (0x40) set, e.g. `c0 02` for `80 02`. For a step it
+        /// proves receipt, not that the step was applied, and it carries no level.
+        var acknowledgement: Data { Data([UInt8(rawValue >> 8) | 0x40, UInt8(rawValue & 0xFF)]) }
+
         var isStep: Bool { [.volumeUp, .volumeDown, .bassUp, .bassDown].contains(self) }
     }
 

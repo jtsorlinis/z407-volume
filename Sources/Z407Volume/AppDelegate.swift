@@ -37,8 +37,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         get { defaults.bool(forKey: needsSyncKey) }
         set { defaults.set(newValue, forKey: needsSyncKey) }
     }
-    /// Sync writes not yet sent in the current session; any left when it ends means redo.
-    private var syncWritesRemaining = 0
+    /// Sync steps the speaker hasn't acknowledged yet in the current session; any left when it
+    /// ends means redo.
+    private var syncStepsRemaining = 0
     /// Launch and wake connect straight away to sync, once Bluetooth is up.
     private var connectWhenAvailable = false
     private var input: Z407.Input? { defaults.string(forKey: inputKey).flatMap(Z407.Input.init(rawValue:)) }
@@ -61,14 +62,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         link.onStateChange = { [weak self] state in self?.linkStateChanged(state) }
         link.sessionPrologue = { [weak self] in self?.syncCommands() ?? [] }
-        link.onWrite = { [weak self] command in
+        link.onStepConfirmed = { [weak self] step in
             guard let self else { return }
-            self.volume.track(command)
-            self.bass.track(command)
-            if self.syncWritesRemaining > 0 {
-                self.syncWritesRemaining -= 1
-                if self.syncWritesRemaining == 0 { Diagnostics.record("Sync complete") }
-            }
+            self.volume.track(step)
+            self.bass.track(step)
+            self.settleSyncStep(confirmed: true)
+        }
+        link.onStepUnconfirmed = { [weak self] step in
+            guard let self else { return }
+            self.settleSyncStep(confirmed: false)
+            self.scheduleSync(reason: "\(step) was not acknowledged", connectNow: false)
+        }
+        link.onAdvertisingGap = { [weak self] in
+            self?.scheduleSync(reason: "another remote had the speaker, or it was off", connectNow: false)
         }
         link.onResponse = { [weak self] response in self?.handle(response) }
         volume.view.onSet = { [weak self] target in
@@ -148,20 +154,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Run at the start of each session: dips volume and bass to zero, the only knowable level,
     /// and back to the estimates.
-    private func syncCommands() -> [Z407.Command] {
+    private func syncCommands() -> [Z407Link.Write] {
         guard needsSync else { return [] }
         needsSync = false
-        let commands = volume.resyncCommands() + bass.resyncCommands()
-        syncWritesRemaining = commands.count
-        return commands
+        let writes = volume.resyncWrites() + bass.resyncWrites()
+        syncStepsRemaining = writes.count
+        return writes
+    }
+
+    /// Counts off a sync step once the speaker acknowledges it, or once it's written off as
+    /// unconfirmed (which schedules another sync).
+    private func settleSyncStep(confirmed: Bool) {
+        guard syncStepsRemaining > 0 else { return }
+        syncStepsRemaining -= 1
+        if syncStepsRemaining == 0 && confirmed { Diagnostics.record("Sync complete") }
     }
 
     private func linkStateChanged(_ state: Z407Link.State) {
         switch state {
         case .unreachable:
             scheduleSync(reason: "speaker was unreachable", connectNow: false)
-        case .idle where syncWritesRemaining > 0:
-            syncWritesRemaining = 0
+        case .idle where syncStepsRemaining > 0:
+            syncStepsRemaining = 0
             scheduleSync(reason: "previous sync was cut short", connectNow: false)
         default:
             break

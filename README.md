@@ -118,19 +118,23 @@ Speaker is on). Hover over the menu bar icon for the explanation.
 
 The Z407 accepts only single up/down steps for volume (32 steps) and bass (16 steps). It never reports either
 level, and it doesn't report mute (see [below](#reading-the-levels-not-possible)). So the sliders show a count of
-the steps this app has sent, saved across restarts. Dragging a slider sends the difference. The estimate drifts
-when something else changes the speaker: its dial, the other computer, or the speaker losing power.
+the steps the speaker has acknowledged, saved across restarts. Dragging a slider sends the difference. The
+estimate drifts when something else changes the speaker: its dial, the other computer, or the speaker losing
+power. The app watches for those and [syncs](#syncing) after them.
 
 ### Syncing
 
 A sync steps volume and bass down past zero, the only level that can be known, and then back up to the saved
-levels. It takes about 3 s, and presses made during it follow once it finishes. The Mac's levels win, so
-anything another client changed is undone. A sync runs at the start of the next session after:
+levels. It takes about 5 s with a good signal (−58 dBm), and 7.5–12 s at the edge of Bluetooth range (−85 to
+−98 dBm). Presses made during it follow once it finishes. The Mac's levels win, so anything another client changed is undone. A sync runs at
+the start of the next session after:
 
 - the app starts, unless **Sync on Startup** is off (it connects straight away);
 - the Mac wakes (it connects straight away);
 - the speaker was unreachable, because another client held it or it was off (at your next press);
-- a sync was cut short (at the next session);
+- the speaker stopped advertising for more than 5 s while this app had released it, so another remote (the dial,
+  the other computer) held it, or it was off (at your next press). This is only watched on mains power;
+- a step wasn't acknowledged, or a sync was cut short (at the next session);
 - **Re-sync Now**.
 
 ### Mute
@@ -157,9 +161,21 @@ it, so there's no reliable way to know or show whether it's muted. Press the dia
   keep-alives are answered with `84 00`. A connection takes about 0.3–1 s, and most of that is waiting for
   the speaker's next advertisement. Unanswered attempts give up after 6 s and mark the speaker Unreachable.
   The link is released after 5 idle seconds, before sleep, and on quit.
-- **Pacing:** volume and bass steps go out 40 ms apart. The speaker acknowledges steps sent back to back, but
-  it doesn't apply them all, which causes audible glitches and drifting sliders. An acknowledgement means the
-  step was received, not that it was applied.
+- **Watching while released:** on mains power, the app keeps scanning for the speaker's advertisements while
+  it isn't connected. The speaker only advertises while no remote holds it, so a gap of more than 5 s means
+  another remote had it, or it was off, and schedules a sync. A second client was noticed 0.1 s after it let
+  go. With a good signal the longest gap in 2 idle minutes was 2.7 s, but at the edge of range gaps reached
+  5.4 s with no other remote, so a weak signal can cause an unneeded sync. The scan has bluetoothd handle
+  every advertisement in range, which costs it about 1–1.5 % CPU, so it's off on battery.
+  Wake already syncs, which covers most time away from the desk.
+- **Pacing:** the speaker acknowledges steps that reach it back to back (`c0 00`–`c0 03`), but it doesn't
+  apply them all, which causes audible glitches and drifting sliders. A timer alone can't prevent this:
+  the link stalls for up to about 0.3 s and then delivers several steps together. So each volume or bass
+  step waits until the speaker has acknowledged the previous one, and at least 40 ms after it was sent. The
+  slider counts a step only once it's acknowledged. A step that's never acknowledged (none in 1.5 s, or the
+  link closes) schedules a sync, since it may or may not have been applied. Exception: a sync's sweep down
+  to zero goes out every 40 ms without waiting, with 10 extra steps to cover any the speaker drops, since
+  extra steps at zero do nothing. An acknowledgement means the step was received, not that it was applied.
 - **Protocol** (`Z407Protocol.swift`): commands, responses, and input reports, from
   [freundTech/logi-z407-reverse-engineering](https://github.com/freundTech/logi-z407-reverse-engineering/blob/main/doc/Protocol.md)
   and its [PR #2](https://github.com/freundTech/logi-z407-reverse-engineering/pull/2).
@@ -173,7 +189,8 @@ the tunables:
 |---|---|---|
 | `VolumeSteps` | 32 | Volume steps from silent to full |
 | `BassSteps` | 16 | Bass steps from minimum to maximum |
-| `StepIntervalMs` | 40 | Gap between volume/bass steps; lower is faster, but steps start to get lost |
+| `StepIntervalMs` | 40 | Minimum gap between volume/bass steps. Each step also waits for the previous step's acknowledgement, except in a sync's sweep down to zero |
+| `AdvertisingGapSeconds` | 5 | How long the speaker can stop advertising while released before the app assumes another remote had it |
 
 For example, `defaults write io.github.jtsorlinis.z407-volume StepIntervalMs -int 30`. The app picks up the
 change on the next step.
@@ -186,6 +203,9 @@ batteries out of the dial if you want this app to be the only remote.
 
 The other computer also has to let go. A client that stays connected (for example, the androrama web app, which
 never disconnects) stops the speaker from advertising, and this app will report Unreachable.
+
+On mains power, this app notices when another remote had the speaker, because the speaker stops advertising
+while it's held. It then syncs at your next press, which puts back this Mac's levels.
 
 ## Reading the levels: not possible
 
@@ -220,8 +240,8 @@ version into the app and publishes a GitHub release with the zip.
 
 - `swift scripts/make-icon.swift` redraws the app icon (`Resources/AppIcon.icns`, `docs/icon.png`) from code.
 
-Both probes run as a second instance. The menu app has to be idle or quit first, because the speaker accepts
-only one client.
+Both probes run as a second instance. Quit the menu app first. The speaker accepts only one client, and while the
+menu app watches for other remotes (on mains power), a second instance of the app gets no scan results or replies.
 
 - `--probe [--up N]`: GATT dump and level-readback experiment (above).
 - `--speed-probe`: times a pipelined handshake and unpaced bursts of 10 steps. It judges bursts by

@@ -14,11 +14,26 @@ final class Z407Link: NSObject {
         case unreachable
     }
 
+    /// A queued command. A volume/bass step normally waits until every earlier step is
+    /// acknowledged; a `timed` one waits only `stepInterval`. Timed suits a sweep to the floor,
+    /// where extra steps do nothing, so a margin covers any the speaker drops.
+    struct Write {
+        let command: Z407.Command
+        var timed = false
+    }
+
     var onStateChange: ((State) -> Void)?
-    /// Called when a command has actually been written to the speaker.
-    var onWrite: ((Z407.Command) -> Void)?
+    /// Called when the speaker acknowledges a volume/bass step: the point at which it counts.
+    var onStepConfirmed: ((Z407.Command) -> Void)?
+    /// Called for a step that was written but never acknowledged (timed out, or the link closed
+    /// first): the speaker may or may not have applied it.
+    var onStepUnconfirmed: ((Z407.Command) -> Void)?
+    /// Called when the speaker stopped advertising for longer than `advertisingGapLimit` while this
+    /// app had released it: another remote (the dial, another computer) held it, or it was off.
+    /// Either may have changed its levels.
+    var onAdvertisingGap: (() -> Void)?
     /// Commands to write at the start of each session, ahead of queued presses.
-    var sessionPrologue: (() -> [Z407.Command])?
+    var sessionPrologue: (() -> [Write])?
     /// Speaker notifications other than the initiate handshake step.
     var onResponse: ((Data) -> Void)?
     private(set) var state: State = .bluetoothUnavailable {
@@ -29,16 +44,31 @@ final class Z407Link: NSObject {
         }
     }
 
-    /// Commands accepted by `send` but not yet written.
-    var pendingCommands: [Z407.Command] { queued + outbox }
+    /// Commands accepted by `send` whose effect isn't confirmed yet: steps awaiting their
+    /// acknowledgement, then those not yet written.
+    var pendingCommands: [Z407.Command] { inFlight + (queued + outbox).map(\.command) }
 
     private let idleRelease: TimeInterval = 5
     private let acquireTimeout: TimeInterval = 6
-    /// The speaker acknowledges every step however fast they arrive, but doesn't apply steps
-    /// written back to back (audible glitches, level drift); 40 ms apart is reliable. Override with
+    /// The speaker acknowledges every step however fast they arrive, but doesn't apply steps that
+    /// reach it back to back (audible glitches, level drift). A timer alone can't prevent that: link
+    /// stalls of up to ~0.3 s deliver several timed writes together. So a step also waits for the
+    /// earlier steps' acknowledgements (unless `timed`), and at least this long after the previous
+    /// step was written. Override with
     /// `defaults write io.github.jtsorlinis.z407-volume StepIntervalMs -int N`.
     private var stepInterval: TimeInterval {
         Double(UserDefaults.standard.object(forKey: "StepIntervalMs") as? Int ?? 40) / 1000
+    }
+    /// Acknowledgements have taken at most ~0.6 s; with no acknowledgement for this long, the
+    /// steps in flight are written off as unconfirmed, and the next ones go ahead.
+    private let ackTimeout: TimeInterval = 1.5
+    /// The speaker advertises only while no remote holds it. Another instance of this app holds it
+    /// for about 6 s at least, the dial for minutes. Advertisements also go unseen at the edge of
+    /// range: gaps of up to 5.4 s were seen at -98 dBm with no other remote. Override with
+    /// `defaults write io.github.jtsorlinis.z407-volume AdvertisingGapSeconds -float N`.
+    private var advertisingGapLimit: TimeInterval {
+        let seconds = UserDefaults.standard.double(forKey: "AdvertisingGapSeconds")
+        return seconds > 0 ? seconds : 5
     }
     /// Fits a full volume re-sync issued while disconnected.
     private let maxQueued = 128
@@ -56,18 +86,24 @@ final class Z407Link: NSObject {
     /// pipelined `84 00`, later ones are keep-alives that need a fresh `84 00`.
     private var challengeAnswered = false
     /// User commands issued before the handshake reply.
-    private var queued: [Z407.Command] = []
+    private var queued: [Write] = []
     /// Commands waiting for their write slot.
-    private var outbox: [Z407.Command] = []
+    private var outbox: [Write] = []
+    /// Steps written and not yet acknowledged, oldest first.
+    private var inFlight: [Z407.Command] = []
+    /// While released: when the speaker last advertised (or watching began). Nil while not watching.
+    private var lastAdvertisement: Date?
     private var idleTimer: Timer?
     private var acquireTimer: Timer?
     private var stepTimer: Timer?
+    private var ackTimer: Timer?
 
     override init() {
         super.init()
         central = CBCentralManager(
             delegate: self, queue: nil,
             options: [CBCentralManagerOptionShowPowerAlertKey: false])
+        PowerSource.observe { [weak self] in self?.powerSourceChanged() }
     }
 
     func send(_ command: Z407.Command) {
@@ -101,10 +137,21 @@ final class Z407Link: NSObject {
 
     private func enqueue(_ command: Z407.Command) {
         guard queued.count < maxQueued else { return }
-        queued.append(command)
+        queued.append(Write(command: command))
     }
 
     private func acquire() {
+        if let last = lastAdvertisement {
+            // Stop the watch's scan: while a released link's disconnect is pending, an
+            // advertisement must not start a connection (`dial()` scans once it's safe).
+            lastAdvertisement = nil
+            central.stopScan()
+            let gap = Date().timeIntervalSince(last)
+            if gap > advertisingGapLimit {
+                Diagnostics.record(String(format: "No advertisement for %.1f s: another remote has or had the speaker, or it was off", gap))
+                onAdvertisingGap?()
+            }
+        }
         state = .connecting
         acquireTimer = commonModeTimer(acquireTimeout) { $0.acquireTimedOut() }
         if releasing == nil { dial() }
@@ -139,7 +186,7 @@ final class Z407Link: NSObject {
     /// the handshake reply so none land before the session is up.
     private func startSession() {
         challengeAnswered = true
-        outbox = [.handshakeInitiate, .handshakeAcknowledge]
+        outbox = [Write(command: .handshakeInitiate), Write(command: .handshakeAcknowledge)]
         pump()
     }
 
@@ -167,10 +214,13 @@ final class Z407Link: NSObject {
     }
 
     private func teardown(to newState: State) {
-        for timer in [idleTimer, acquireTimer, stepTimer] { timer?.invalidate() }
+        for timer in [idleTimer, acquireTimer, stepTimer, ackTimer] { timer?.invalidate() }
         idleTimer = nil
         acquireTimer = nil
         stepTimer = nil
+        ackTimer = nil
+        writeOffInFlight("Link closed")
+        lastAdvertisement = nil
         if central.state == .poweredOn {
             central.stopScan()
             if let p = peripheral, p.state != .disconnected {
@@ -187,6 +237,7 @@ final class Z407Link: NSObject {
         queued.removeAll()
         outbox.removeAll()
         state = newState
+        startWatching()
     }
 
     private func fail(_ reason: String) {
@@ -197,21 +248,26 @@ final class Z407Link: NSObject {
     // MARK: - Writes
 
     private func enqueueWrite(_ command: Z407.Command) {
-        outbox.append(command)
+        outbox.append(Write(command: command))
         pump()
     }
 
-    /// Writes queued commands, pausing `stepInterval` after each volume/bass step; flow control
-    /// (`peripheralIsReady`) and the step timer both re-invoke it.
+    /// Writes queued commands in order, pausing `stepInterval` after each volume/bass step. A step
+    /// that isn't `timed` also waits until every earlier step is acknowledged, so the speaker has
+    /// taken them before it arrives. Flow control (`peripheralIsReady`), the step timer and
+    /// acknowledgements re-invoke it.
     private func pump() {
-        guard stepTimer == nil, !outbox.isEmpty, let p = peripheral, let c = commandCharacteristic else { return }
-        while !outbox.isEmpty && stepTimer == nil {
+        guard let p = peripheral, let c = commandCharacteristic else { return }
+        while let next = outbox.first, stepTimer == nil,
+              !(next.command.isStep && !next.timed && !inFlight.isEmpty) {
             if writeType == .withoutResponse && !p.canSendWriteWithoutResponse { break }
-            let command = outbox.removeFirst()
+            outbox.removeFirst()
+            let command = next.command
             p.writeValue(command.payload, for: c, type: writeType)
             Diagnostics.record("→ \(command) [\(command.payload.hex)]")
-            onWrite?(command)
             if command.isStep {
+                inFlight.append(command)
+                armAckTimer()
                 stepTimer = commonModeTimer(stepInterval) {
                     $0.stepTimer = nil
                     $0.pump()
@@ -220,6 +276,78 @@ final class Z407Link: NSObject {
         }
         if state == .ready { armIdleTimer() }
     }
+
+    /// Whether `value` acknowledges a step in flight.
+    private func acknowledgesStep(_ value: Data) -> Bool {
+        inFlight.contains { $0.acknowledgement == value }
+    }
+
+    /// Acks echo the command, so one is matched to the oldest step in flight with that command.
+    private func stepAcknowledged(_ value: Data) {
+        guard let index = inFlight.firstIndex(where: { $0.acknowledgement == value }) else { return }
+        let step = inFlight.remove(at: index)
+        armAckTimer()
+        onStepConfirmed?(step)
+        pump()
+    }
+
+    /// Runs while steps are in flight; each write and acknowledgement restarts it.
+    private func armAckTimer() {
+        ackTimer?.invalidate()
+        ackTimer = inFlight.isEmpty ? nil : commonModeTimer(ackTimeout) {
+            $0.ackTimer = nil
+            $0.writeOffInFlight("No acknowledgement for \($0.ackTimeout) s")
+            $0.pump()
+        }
+    }
+
+    private func writeOffInFlight(_ reason: String) {
+        guard !inFlight.isEmpty else { return }
+        let steps = inFlight
+        inFlight.removeAll()
+        Diagnostics.record("\(reason): \(steps.count) step(s) unconfirmed \(steps)")
+        steps.forEach { onStepUnconfirmed?($0) }
+    }
+
+    // MARK: - Watching while released
+
+    /// While released, scans for the speaker's advertisements, which stop whenever any remote
+    /// holds it. Advertisements from any Z407 count: matching the remembered identifier would
+    /// misfire if the speaker's address ever changed, and two Z407s in range is unlikely.
+    /// Only on mains power: the scan reports every advertisement in range, which keeps bluetoothd
+    /// at about 1 % CPU. On battery, other remotes go unnoticed until the next sync (wake, etc.).
+    private func startWatching() {
+        guard central.state == .poweredOn, state == .idle || state == .unreachable,
+              PowerSource.isExternal else { return }
+        lastAdvertisement = Date()
+        central.scanForPeripherals(withServices: [Z407.service],
+                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+    }
+
+    private func powerSourceChanged() {
+        if PowerSource.isExternal {
+            guard lastAdvertisement == nil else { return }
+            startWatching()
+            if lastAdvertisement != nil { Diagnostics.record("On mains power: watching for other remotes") }
+        } else if lastAdvertisement != nil {
+            lastAdvertisement = nil
+            central.stopScan()
+            Diagnostics.record("On battery: stopped watching for other remotes")
+        }
+    }
+
+    private func sawAdvertisement() {
+        guard let last = lastAdvertisement else { return }
+        let now = Date()
+        let gap = now.timeIntervalSince(last)
+        lastAdvertisement = now
+        if gap > advertisingGapLimit {
+            Diagnostics.record(String(format: "Speaker advertising again after %.1f s: another remote had it, or it was off", gap))
+            onAdvertisingGap?()
+        } else if gap > advertisingGapLimit / 2 {
+            Diagnostics.record(String(format: "Advertisement gap %.1f s (limit %.1f s)", gap, advertisingGapLimit))
+        }
+    }
 }
 
 // Delegates are called on the main queue (`queue: nil` above).
@@ -227,7 +355,10 @@ extension Z407Link: @preconcurrency CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         Diagnostics.record("Bluetooth power: \(central.state.name), permission: \(CBManager.authorization.name)")
         if central.state == .poweredOn {
-            if state == .bluetoothUnavailable { state = .idle }
+            if state == .bluetoothUnavailable {
+                state = .idle
+                startWatching()
+            }
         } else {
             releasing = nil
             teardown(to: .bluetoothUnavailable)
@@ -236,7 +367,7 @@ extension Z407Link: @preconcurrency CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral,
                         advertisementData: [String: Any], rssi: NSNumber) {
-        guard state == .connecting else { return }
+        guard state == .connecting else { return sawAdvertisement() }
         central.stopScan()
         Diagnostics.record("Discovered \(p.name ?? "unnamed") \(p.identifier) RSSI \(rssi)")
         guard peripheral?.identifier != p.identifier else { return }
@@ -263,6 +394,8 @@ extension Z407Link: @preconcurrency CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         if p === releasing {
             releasing = nil
+            // The speaker only starts advertising again now, so the watch's clock starts here.
+            if lastAdvertisement != nil { lastAdvertisement = Date() }
             if state == .connecting && peripheral == nil { dial() }
             return
         }
@@ -312,11 +445,15 @@ extension Z407Link: @preconcurrency CBPeripheralDelegate {
             if challengeAnswered {
                 challengeAnswered = false
             } else {
-                enqueueWrite(.handshakeAcknowledge)
+                // A keep-alive: answer ahead of queued steps, which can take seconds to drain.
+                outbox.insert(Write(command: .handshakeAcknowledge), at: 0)
+                pump()
             }
         case _ where Z407.Response.isAcknowledge(value):
             if state == .connecting { becomeReady() }
             onResponse?(value)
+        case _ where acknowledgesStep(value):
+            stepAcknowledged(value)
         default:
             onResponse?(value)
         }

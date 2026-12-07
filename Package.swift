@@ -5,6 +5,6 @@ let package = Package(
     name: "Z407Volume",
     platforms: [.macOS(.v13)],
     targets: [
-        .executableTarget(name: "Z407Volume", path: "Sources/Z407Volume")
+        .executableTarget(name: "Z407Volume")
     ]
 )

@@ -45,8 +45,7 @@ jobs:
         env:
           SWIFT_BUILD_FLAGS: --arch arm64 --arch x86_64
         run: |
-          # Ad hoc unless the release identity was imported above.
-          export SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+          # build.sh signs ad hoc unless the release identity was imported above.
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             export VERSION="${GITHUB_REF_NAME#v}"
             echo "ZIP=Z407Volume-$VERSION.zip" >> "$GITHUB_ENV"

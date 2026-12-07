@@ -25,9 +25,11 @@ if [[ -z "${SIGN_IDENTITY:-}" ]]; then
     fi
 fi
 
-read -ra FLAGS <<< "${SWIFT_BUILD_FLAGS:-}"
-swift build -c release ${FLAGS[@]+"${FLAGS[@]}"}
-BIN="$(swift build -c release ${FLAGS[@]+"${FLAGS[@]}"} --show-bin-path)/Z407Volume"
+# Unquoted on purpose, so the flags split into separate arguments.
+# shellcheck disable=SC2086
+swift build -c release ${SWIFT_BUILD_FLAGS:-}
+# shellcheck disable=SC2086
+BIN="$(swift build -c release ${SWIFT_BUILD_FLAGS:-} --show-bin-path)/Z407Volume"
 
 APP=build/Z407Volume.app
 rm -rf "$APP"
@@ -41,13 +43,14 @@ fi
 codesign --force --sign "$SIGN_IDENTITY" ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"} "$APP"
 echo "Built $APP (signed: $SIGN_IDENTITY)"
 
+INSTALLED=~/Applications/Z407Volume.app
 if [[ "${1:-}" == "install" || "${1:-}" == "run" ]]; then
     pkill -x Z407Volume || true
     mkdir -p ~/Applications
-    rm -rf ~/Applications/Z407Volume.app
-    ditto "$APP" ~/Applications/Z407Volume.app
-    echo "Installed ~/Applications/Z407Volume.app"
+    rm -rf "$INSTALLED"
+    ditto "$APP" "$INSTALLED"
+    echo "Installed $INSTALLED"
 fi
 if [[ "${1:-}" == "run" ]]; then
-    open ~/Applications/Z407Volume.app
+    open "$INSTALLED"
 fi

@@ -8,7 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let lastEventLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let accessibilityItem = NSMenuItem(title: "Open Accessibility Settings…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+    private lazy var accessibilityItem = item("Open Accessibility Settings…", #selector(openAccessibilitySettings))
     /// Step counts were counted by ear on a Z407.
     private let volume = SteppedLevel(
         name: "Volume", up: .volumeUp, down: .volumeDown, levelKey: "EstimatedLevel", stepsKey: "VolumeSteps",
@@ -16,12 +16,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let bass = SteppedLevel(
         name: "Bass", up: .bassUp, down: .bassDown, levelKey: "EstimatedBass", stepsKey: "BassSteps",
         defaultSteps: 16, symbols: ("minus", "plus"))
+    private var levels: [SteppedLevel] { [volume, bass] }
     private var inputItems: [Z407.Input: NSMenuItem] = [:]
     /// Shown only when the menu is opened with Option held, like the Wi-Fi menu.
     private var advancedItems: [NSMenuItem] = []
-    private let interceptItem = NSMenuItem(title: "Volume Keys Control Speaker", action: #selector(toggleIntercept), keyEquivalent: "")
-    private let syncOnStartItem = NSMenuItem(title: "Sync on Startup", action: #selector(toggleSyncOnStart), keyEquivalent: "")
-    private let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
+    private lazy var interceptItem = item("Volume Keys Control Speaker", #selector(toggleIntercept))
+    private lazy var syncOnStartItem = item("Sync on Startup", #selector(toggleSyncOnStart))
+    private lazy var loginItem = item("Open at Login", #selector(toggleLogin))
     private var accessPoll: Timer?
 
     private let defaults = UserDefaults.standard
@@ -64,8 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         link.sessionPrologue = { [weak self] in self?.syncCommands() ?? [] }
         link.onStepConfirmed = { [weak self] step in
             guard let self else { return }
-            self.volume.track(step)
-            self.bass.track(step)
+            self.levels.forEach { $0.track(step) }
             self.settleSyncStep(confirmed: true)
         }
         link.onStepUnconfirmed = { [weak self] step in
@@ -77,19 +77,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.scheduleSync(reason: "another remote had the speaker, or it was off", connectNow: false)
         }
         link.onResponse = { [weak self] response in self?.handle(response) }
-        volume.view.onSet = { [weak self] target in
-            guard let self else { return }
-            self.send(self.volume.commands(toReach: target, pending: self.link.pendingCommands))
-        }
-        volume.view.onStep = { [weak self] delta in
-            self?.send([delta > 0 ? .volumeUp : .volumeDown])
-        }
-        bass.view.onStep = { [weak self] delta in
-            self?.send([delta > 0 ? .bassUp : .bassDown])
-        }
-        bass.view.onSet = { [weak self] target in
-            guard let self else { return }
-            self.send(self.bass.commands(toReach: target, pending: self.link.pendingCommands))
+        for level in levels {
+            // Unowned: the level owns the view that holds these closures.
+            level.view.onSet = { [weak self, unowned level] target in
+                guard let self else { return }
+                self.send(level.commands(toReach: target, pending: self.link.pendingCommands))
+            }
+            level.view.onStep = { [weak self, unowned level] delta in
+                self?.send([level.step(delta)])
+            }
         }
         startKeyTap()
 
@@ -147,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func connectIfWanted() {
-        guard connectWhenAvailable, link.state == .idle || link.state == .unreachable else { return }
+        guard connectWhenAvailable, link.state.isReleased else { return }
         connectWhenAvailable = false
         link.open()
     }
@@ -157,7 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func syncCommands() -> [Z407Link.Write] {
         guard needsSync else { return [] }
         needsSync = false
-        let writes = volume.resyncWrites() + bass.resyncWrites()
+        let writes = levels.flatMap { $0.resyncWrites() }
         syncStepsRemaining = writes.count
         return writes
     }
@@ -231,10 +227,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastEventLine.isEnabled = false
         menu.addItem(statusLine)
         menu.addItem(advanced(lastEventLine))
-        accessibilityItem.target = self
         menu.addItem(accessibilityItem)
         menu.addItem(.separator())
-        for level in [volume, bass] {
+        for level in levels {
             let item = NSMenuItem()
             item.view = level.view
             menu.addItem(item)
@@ -246,11 +241,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             inputItems[input] = item
             return item
         }))
-        interceptItem.target = self
-        loginItem.target = self
         menu.addItem(submenu("Options", [interceptItem, loginItem]))
         menu.addItem(advanced(.separator()))
-        syncOnStartItem.target = self
         menu.addItem(advanced(syncOnStartItem))
         menu.addItem(advanced(item("Enter Bluetooth Pairing Mode", #selector(enablePairing))))
         menu.addItem(advanced(item("Factory Reset Speaker…", #selector(factoryReset))))
@@ -275,6 +267,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         let showAdvanced = NSEvent.modifierFlags.contains(.option)
         for item in advancedItems { item.isHidden = !showAdvanced }
+        // Asked here, not in `refresh()`: it's an IPC round trip, and only an open menu shows it.
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
     private func submenu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
@@ -287,25 +281,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refresh() {
         // The status line sets the menu's width, so it stays short; the explanation is the tooltip.
-        let (symbol, text, detail): (String, String, String)
         let needsAccessibility = keys.isIntercepting && !keys.isRunning
-        if needsAccessibility {
-            (symbol, text, detail) = ("exclamationmark.triangle", "Needs Accessibility access",
-                                      "Turn on Z407 Volume in System Settings › Privacy & Security › Accessibility")
+        let (symbol, text, detail): (String, String, String) = if needsAccessibility {
+            ("exclamationmark.triangle", "Needs Accessibility access",
+             "Turn on Z407 Volume in System Settings › Privacy & Security › Accessibility")
         } else {
             switch link.state {
             case .bluetoothUnavailable:
-                (symbol, text, detail) = ("exclamationmark.triangle", "Bluetooth unavailable",
-                                          "Bluetooth is off, or Z407 Volume isn't allowed to use it")
+                ("exclamationmark.triangle", "Bluetooth unavailable",
+                 "Bluetooth is off, or Z407 Volume isn't allowed to use it")
             case .idle:
-                (symbol, text, detail) = ("hifispeaker", "Disconnected",
-                                          "Speaker released so another device can use it; reconnects when needed")
+                ("hifispeaker", "Disconnected",
+                 "Speaker released so another device can use it; reconnects when needed")
             case .connecting:
-                (symbol, text, detail) = ("antenna.radiowaves.left.and.right", "Connecting…", "Connecting to the speaker")
+                ("antenna.radiowaves.left.and.right", "Connecting…", "Connecting to the speaker")
             case .ready:
-                (symbol, text, detail) = ("hifispeaker.fill", "Connected", "Releases the speaker after 5 s idle")
+                ("hifispeaker.fill", "Connected", "Releases the speaker after \(Int(link.idleRelease)) s idle")
             case .unreachable:
-                (symbol, text, detail) = ("speaker.slash", "Unreachable", "The speaker is asleep or in use by another remote")
+                ("speaker.slash", "Unreachable", "The speaker is asleep or in use by another remote")
             }
         }
         statusLine.title = text
@@ -319,12 +312,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             statusItem.button?.title = "Z407"
         }
         statusItem.button?.toolTip = "Z407 Volume: \(text)\n\(detail)"
-        volume.refreshView()
-        bass.refreshView()
+        levels.forEach { $0.refreshView() }
         for (candidate, item) in inputItems { item.state = candidate == input ? .on : .off }
         interceptItem.state = keys.isIntercepting ? .on : .off
         syncOnStartItem.state = syncOnStart ? .on : .off
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
     }
 
     @objc private func willSleep() { link.release() }
@@ -337,6 +328,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         keys.isIntercepting.toggle()
         defaults.set(keys.isIntercepting, forKey: interceptKey)
         Diagnostics.record("Volume keys control speaker: \(keys.isIntercepting)")
+        if !keys.isIntercepting {
+            // Nothing wants the tap any more, so stop waiting for the permission.
+            accessPoll?.invalidate()
+            accessPoll = nil
+        }
         startKeyTap()
         refresh()
     }
@@ -373,7 +369,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             NSAlert(error: error).runModal()
         }
-        refresh()
     }
 
     @objc private func copyDiagnostics() {

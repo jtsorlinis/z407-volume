@@ -24,7 +24,7 @@ final class SteppedLevel {
         view = LevelSliderView(title: name, lowSymbol: symbols.low, highSymbol: symbols.high)
     }
 
-    /// Steps from minimum to maximum; override with `defaults write io.github.jtsorlinis.z407-volume <stepsKey> -int N`.
+    /// Steps from minimum to maximum; the `stepsKey` default overrides it (README › Settings).
     var steps: Int { max(1, defaults.object(forKey: stepsKey) as? Int ?? defaultSteps) }
 
     var level: Int {
@@ -36,13 +36,13 @@ final class SteppedLevel {
         view.show(level: level, steps: steps)
     }
 
+    /// The command for one step up (`delta > 0`) or down.
+    func step(_ delta: Int) -> Z407.Command { delta > 0 ? up : down }
+
     /// Updates the estimate if `command` is one of this level's steps.
     func track(_ command: Z407.Command) {
-        switch command {
-        case up: level = min(steps, level + 1)
-        case down: level = max(0, level - 1)
-        default: return
-        }
+        guard command == up || command == down else { return }
+        level = projected(after: [command])
         refreshView()
     }
 
@@ -61,7 +61,7 @@ final class SteppedLevel {
     func commands(toReach target: Int, pending: [Z407.Command]) -> [Z407.Command] {
         let delta = target - projected(after: pending)
         Diagnostics.record("\(name) slider: \(level) → \(target) (\(delta > 0 ? "+" : "")\(delta) steps)")
-        return Array(repeating: delta > 0 ? up : down, count: abs(delta))
+        return Array(repeating: step(delta), count: abs(delta))
     }
 
     /// The floor is the only level that can be known: step past it, then back up to the estimate.

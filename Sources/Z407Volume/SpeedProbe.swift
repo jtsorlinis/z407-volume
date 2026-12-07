@@ -1,4 +1,3 @@
-import AppKit
 import CoreBluetooth
 
 /// `open -n Z407Volume.app --args --speed-probe`: times (1) the handshake and a first command
@@ -12,7 +11,8 @@ final class SpeedProbe: NSObject {
     private var command: CBCharacteristic?
     private var t0 = Date()
     private var outbox: [Z407.Command] = []
-    private var acks: [UInt8: Int] = [:]
+    /// Notifications received in the current burst, counted by payload.
+    private var received: [Data: Int] = [:]
     private let burst = 10
 
     func start() {
@@ -51,18 +51,20 @@ final class SpeedProbe: NSObject {
         }
     }
 
+    private func acks(of step: Z407.Command) -> Int { received[step.acknowledgement, default: 0] }
+
     private func runBursts() {
-        acks = [:]
+        received = [:]
         t0 = Date()
         record("burst: \(burst) down, flow control only")
         write(Array(repeating: .volumeDown, count: burst))
         after(1.5) { probe in
-            probe.record("down acks \(probe.acks[0x03, default: 0])/\(probe.burst)")
+            probe.record("down acks \(probe.acks(of: .volumeDown))/\(probe.burst)")
             probe.t0 = Date()
             probe.record("burst: \(probe.burst) up, flow control only")
             probe.write(Array(repeating: .volumeUp, count: probe.burst))
             probe.after(1.5) { probe in
-                probe.record("up acks \(probe.acks[0x02, default: 0])/\(probe.burst)")
+                probe.record("up acks \(probe.acks(of: .volumeUp))/\(probe.burst)")
                 probe.finish("done")
             }
         }
@@ -115,7 +117,7 @@ extension SpeedProbe: @preconcurrency CBPeripheralDelegate {
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
         let value = c.value ?? Data()
         record("← [\(value.hex)]")
-        if value.count == 2 && value.first == 0xC0 { acks[value.last!, default: 0] += 1 }
+        received[value, default: 0] += 1
         if value == Z407.Response.initiateAck && outbox.isEmpty {
             record("(speaker asked for acknowledge again)")
         }

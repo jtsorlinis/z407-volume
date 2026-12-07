@@ -1,4 +1,3 @@
-import AppKit
 import CoreBluetooth
 
 /// `open -n Z407Volume.app --args --probe [--up N]`: dumps the speaker's whole GATT table, reads

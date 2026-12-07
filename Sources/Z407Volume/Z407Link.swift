@@ -12,6 +12,9 @@ final class Z407Link: NSObject {
         case ready
         /// Last attempt timed out or was refused: speaker asleep, powered off, or held by another client.
         case unreachable
+
+        /// No session open or opening, so other remotes can have the speaker.
+        var isReleased: Bool { self == .idle || self == .unreachable }
     }
 
     /// A queued command. A volume/bass step normally waits until every earlier step is
@@ -48,14 +51,13 @@ final class Z407Link: NSObject {
     /// acknowledgement, then those not yet written.
     var pendingCommands: [Z407.Command] { inFlight + (queued + outbox).map(\.command) }
 
-    private let idleRelease: TimeInterval = 5
+    let idleRelease: TimeInterval = 5
     private let acquireTimeout: TimeInterval = 6
     /// The speaker acknowledges every step however fast they arrive, but doesn't apply steps that
     /// reach it back to back (audible glitches, level drift). A timer alone can't prevent that: link
     /// stalls of up to ~0.3 s deliver several timed writes together. So a step also waits for the
     /// earlier steps' acknowledgements (unless `timed`), and at least this long after the previous
-    /// step was written. Override with
-    /// `defaults write io.github.jtsorlinis.z407-volume StepIntervalMs -int N`.
+    /// step was written. The `StepIntervalMs` default overrides it (README › Settings).
     private var stepInterval: TimeInterval {
         Double(UserDefaults.standard.object(forKey: "StepIntervalMs") as? Int ?? 40) / 1000
     }
@@ -64,13 +66,13 @@ final class Z407Link: NSObject {
     private let ackTimeout: TimeInterval = 1.5
     /// The speaker advertises only while no remote holds it. Another instance of this app holds it
     /// for about 6 s at least, the dial for minutes. Advertisements also go unseen at the edge of
-    /// range: gaps of up to 5.4 s were seen at -98 dBm with no other remote. Override with
-    /// `defaults write io.github.jtsorlinis.z407-volume AdvertisingGapSeconds -float N`.
+    /// range: gaps of up to 5.4 s were seen at -98 dBm with no other remote. The
+    /// `AdvertisingGapSeconds` default overrides it (README › Settings).
     private var advertisingGapLimit: TimeInterval {
         let seconds = UserDefaults.standard.double(forKey: "AdvertisingGapSeconds")
         return seconds > 0 ? seconds : 5
     }
-    /// Fits a full volume re-sync issued while disconnected.
+    /// Bounds the commands held while a connect is pending (held keys, slider drags).
     private let maxQueued = 128
     private let peripheralIDKey = "Z407PeripheralIdentifier"
 
@@ -81,7 +83,6 @@ final class Z407Link: NSObject {
     /// so a stale callback can't tear down the new session.
     private var releasing: CBPeripheral?
     private var commandCharacteristic: CBCharacteristic?
-    private var writeType: CBCharacteristicWriteType = .withoutResponse
     /// The speaker answers `84 05` with a challenge; the first one is already answered by the
     /// pipelined `84 00`, later ones are keep-alives that need a fresh `84 00`.
     private var challengeAnswered = false
@@ -111,18 +112,18 @@ final class Z407Link: NSObject {
         case .bluetoothUnavailable:
             Diagnostics.record("Dropped \(command): Bluetooth unavailable")
         case .ready:
-            enqueueWrite(command)
-        case .connecting:
-            enqueue(command)
-        case .idle, .unreachable:
-            enqueue(command)
-            acquire()
+            outbox.append(Write(command: command))
+            pump()
+        case .connecting, .idle, .unreachable:
+            if queued.count < maxQueued { queued.append(Write(command: command)) }
+            open()
         }
     }
 
-    /// Starts a session with nothing queued (so `sessionPrologue` runs), unless one is open.
+    /// Starts a session unless one is open or opening. With nothing queued, it still runs
+    /// `sessionPrologue`.
     func open() {
-        guard state == .idle || state == .unreachable else { return }
+        guard state.isReleased else { return }
         acquire()
     }
 
@@ -134,11 +135,6 @@ final class Z407Link: NSObject {
     }
 
     // MARK: - Session lifecycle
-
-    private func enqueue(_ command: Z407.Command) {
-        guard queued.count < maxQueued else { return }
-        queued.append(Write(command: command))
-    }
 
     private func acquire() {
         if let last = lastAdvertisement {
@@ -247,17 +243,14 @@ final class Z407Link: NSObject {
 
     // MARK: - Writes
 
-    private func enqueueWrite(_ command: Z407.Command) {
-        outbox.append(Write(command: command))
-        pump()
-    }
-
     /// Writes queued commands in order, pausing `stepInterval` after each volume/bass step. A step
     /// that isn't `timed` also waits until every earlier step is acknowledged, so the speaker has
     /// taken them before it arrives. Flow control (`peripheralIsReady`), the step timer and
     /// acknowledgements re-invoke it.
     private func pump() {
         guard let p = peripheral, let c = commandCharacteristic else { return }
+        let writeType: CBCharacteristicWriteType =
+            c.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
         while let next = outbox.first, stepTimer == nil,
               !(next.command.isStep && !next.timed && !inFlight.isEmpty) {
             if writeType == .withoutResponse && !p.canSendWriteWithoutResponse { break }
@@ -277,18 +270,15 @@ final class Z407Link: NSObject {
         if state == .ready { armIdleTimer() }
     }
 
-    /// Whether `value` acknowledges a step in flight.
-    private func acknowledgesStep(_ value: Data) -> Bool {
-        inFlight.contains { $0.acknowledgement == value }
-    }
-
     /// Acks echo the command, so one is matched to the oldest step in flight with that command.
-    private func stepAcknowledged(_ value: Data) {
-        guard let index = inFlight.firstIndex(where: { $0.acknowledgement == value }) else { return }
+    /// Returns false if `value` acknowledges no step in flight.
+    private func stepAcknowledged(_ value: Data) -> Bool {
+        guard let index = inFlight.firstIndex(where: { $0.acknowledgement == value }) else { return false }
         let step = inFlight.remove(at: index)
         armAckTimer()
         onStepConfirmed?(step)
         pump()
+        return true
     }
 
     /// Runs while steps are in flight; each write and acknowledgement restarts it.
@@ -317,8 +307,7 @@ final class Z407Link: NSObject {
     /// Only on mains power: the scan reports every advertisement in range, which keeps bluetoothd
     /// at about 1 % CPU. On battery, other remotes go unnoticed until the next sync (wake, etc.).
     private func startWatching() {
-        guard central.state == .poweredOn, state == .idle || state == .unreachable,
-              PowerSource.isExternal else { return }
+        guard central.state == .poweredOn, state.isReleased, PowerSource.isExternal else { return }
         lastAdvertisement = Date()
         central.scanForPeripherals(withServices: [Z407.service],
                                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
@@ -423,7 +412,6 @@ extension Z407Link: @preconcurrency CBPeripheralDelegate {
             return fail("Z407 characteristics not found: \(error?.localizedDescription ?? "missing")")
         }
         commandCharacteristic = command
-        writeType = command.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse
         p.setNotifyValue(true, for: response)
     }
 
@@ -432,7 +420,7 @@ extension Z407Link: @preconcurrency CBPeripheralDelegate {
         guard error == nil, characteristic.isNotifying else {
             return fail("Subscribe failed: \(error?.localizedDescription ?? "not notifying")")
         }
-        Diagnostics.record("Subscribed; sending handshake and queued commands")
+        Diagnostics.record("Subscribed; sending handshake")
         startSession()
     }
 
@@ -452,10 +440,8 @@ extension Z407Link: @preconcurrency CBPeripheralDelegate {
         case _ where Z407.Response.isAcknowledge(value):
             if state == .connecting { becomeReady() }
             onResponse?(value)
-        case _ where acknowledgesStep(value):
-            stepAcknowledged(value)
         default:
-            onResponse?(value)
+            if !stepAcknowledged(value) { onResponse?(value) }
         }
     }
 
